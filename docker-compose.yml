@@ -8,7 +8,7 @@ services:
       - "127.0.0.1:3000:3000"
     environment:
       - WHATSAPP_DEFAULT_ENGINE=NOWEB
-      - WAHA_NOWEB_WA_VERSION=auto-web
+      - WAHA_NOWEB_WA_VERSION=web
       - WAHA_API_KEY=${WAHA_API_KEY}
       - WHATSAPP_API_KEY=${WAHA_API_KEY}
       - WAHA_DASHBOARD_ENABLED=true
