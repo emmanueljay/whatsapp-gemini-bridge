@@ -301,13 +301,11 @@ def ensure_sheet_tabs() -> None:
 
 async def run_sheets_call(fn):
     """Execute a synchronous Google Sheets API call under a lock with a 10s timeout (httplib2 is not thread-safe)."""
-    global sheets_service
     async with sheets_lock:
         try:
             return await asyncio.wait_for(asyncio.to_thread(fn), timeout=10.0)
         except asyncio.TimeoutError:
-            logger.warning("Google Sheets API call timed out after 10s; resetting client.")
-            sheets_service = None
+            logger.warning("Google Sheets API call timed out after 10s.")
             raise
 
 
@@ -532,11 +530,67 @@ async def set_waha_presence_offline(client: Optional[httpx.AsyncClient] = None) 
         logger.debug("set_waha_presence_offline warning: %s", exc)
 
 
+waha_auto_restart_timestamps: deque = deque()
+last_presence_keepalive_ts: float = time.time()
+last_disconnect_sheet_alert_ts: float = 0.0
+
+
 async def keep_presence_offline_loop() -> None:
-    """Periodically re-assert offline presence every 5 minutes in case WhatsApp drifts companion state."""
+    """Every 5 minutes, keep presence offline, send a 2s 12-hourly keep-alive pulse so WhatsApp's 14-day reaper never logs out the linked device, and auto-recover transient FAILED states."""
+    global last_presence_keepalive_ts, last_disconnect_sheet_alert_ts
+    headers = {"X-Api-Key": WAHA_API_KEY, "Content-Type": "application/json"}
     while True:
         await asyncio.sleep(300)
-        await set_waha_presence_offline()
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                r_sess = await client.get(
+                    f"{WAHA_BASE_URL}/api/sessions/{WAHA_SESSION}", headers=headers
+                )
+                if r_sess.status_code != 200:
+                    continue
+                sess_status = str(r_sess.json().get("status") or "")
+                now = time.time()
+                if sess_status == "WORKING":
+                    if now - last_presence_keepalive_ts >= 43200:
+                        logger.info(
+                            "Sending 2s 12-hour online keep-alive pulse on '%s' to prevent WhatsApp 14-day companion expiry...",
+                            WAHA_SESSION,
+                        )
+                        await client.post(
+                            f"{WAHA_BASE_URL}/api/{WAHA_SESSION}/presence",
+                            headers=headers,
+                            json={"presence": "online"},
+                        )
+                        await asyncio.sleep(2.0)
+                        last_presence_keepalive_ts = time.time()
+                    await set_waha_presence_offline(client)
+                elif sess_status == "FAILED":
+                    while waha_auto_restart_timestamps and now - waha_auto_restart_timestamps[0] > 3600:
+                        waha_auto_restart_timestamps.popleft()
+                    if len(waha_auto_restart_timestamps) < 2:
+                        waha_auto_restart_timestamps.append(now)
+                        logger.warning(
+                            "WAHA session '%s' is FAILED; attempting controlled auto-restart (%d/2 this hour)...",
+                            WAHA_SESSION,
+                            len(waha_auto_restart_timestamps),
+                        )
+                        await client.post(
+                            f"{WAHA_BASE_URL}/api/sessions/{WAHA_SESSION}/restart",
+                            headers=headers,
+                        )
+                    elif now - last_disconnect_sheet_alert_ts > 86400:
+                        last_disconnect_sheet_alert_ts = now
+                        asyncio.create_task(
+                            append_message_to_sheet(
+                                SELF_CHAT_ID or "system",
+                                "Gemini Bridge (System Alert)",
+                                "ALERT",
+                                "⚠️ WhatsApp linked-device session is disconnected (status: FAILED / logged out) and needs re-linking via pairing code or QR code.",
+                                f"alert_{int(now)}",
+                            )
+                        )
+        except Exception as exc:
+            logger.debug("keep_presence_offline_loop warning: %s", exc)
 
 
 async def configure_waha_session() -> None:
@@ -605,7 +659,18 @@ async def configure_waha_session() -> None:
                             "WAHA session '%s' already configured (markOnline=False, store.enabled=True).",
                             WAHA_SESSION,
                         )
-                    await set_waha_presence_offline(client)
+                        if data.get("status") == "FAILED":
+                            logger.warning(
+                                "WAHA session '%s' is FAILED on startup; restarting session...",
+                                WAHA_SESSION,
+                            )
+                            await client.post(
+                                f"{WAHA_BASE_URL}/api/sessions/{WAHA_SESSION}/restart",
+                                headers=headers,
+                            )
+                            await asyncio.sleep(5)
+                        if data.get("status") == "WORKING":
+                            await set_waha_presence_offline(client)
                     return
                 elif resp.status_code == 404:
                     logger.info(
