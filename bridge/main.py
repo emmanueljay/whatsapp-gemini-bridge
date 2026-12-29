@@ -8,6 +8,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Request
@@ -54,8 +55,9 @@ reply_timestamps_minute: deque = deque()
 reply_timestamps_hour: deque = deque()
 bot_sent_message_ids: set = set()
 gemini_client: Optional[genai.Client] = None
-sheets_service: Any = None
-sheets_lock = asyncio.Lock()
+_sheets_token: str = ""
+_sheets_token_exp: float = 0.0
+_sheets_tabs_verified: bool = False
 cached_lid_map: Dict[str, str] = {}
 cached_lid_map_ts: float = 0.0
 
@@ -199,91 +201,157 @@ def check_rate_limit() -> bool:
     return True
 
 
-def init_sheets_service():
-    """Initialize Google Sheets API client using VM Application Default Credentials."""
-    global sheets_service
+def init_sheets_service() -> bool:
+    """Compatibility helper; Sheets sync now uses lightweight async httpx + OAuth2 tokens."""
+    return bool(GOOGLE_SHEET_ID)
+
+
+async def get_sheets_access_token() -> Optional[str]:
+    """Fetch and cache an OAuth2 access token for Google Sheets API via GCE metadata or ADC (low memory)."""
+    global _sheets_token, _sheets_token_exp
     if not GOOGLE_SHEET_ID:
         return None
-    if sheets_service is not None:
-        return sheets_service
+    now = time.time()
+    if _sheets_token and now < _sheets_token_exp - 60:
+        return _sheets_token
+    # 1. Fast path on GCE: internal metadata server (zero extra library overhead)
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            r = await client.get(
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+                headers={"Metadata-Flavor": "Google"},
+            )
+            if r.status_code == 200:
+                data = r.json()
+                tok = data.get("access_token")
+                exp_in = int(data.get("expires_in") or 1800)
+                if tok:
+                    _sheets_token = tok
+                    _sheets_token_exp = now + exp_in
+                    return _sheets_token
+    except Exception:
+        pass
+    # 2. Fallback: Application Default Credentials
     try:
         import google.auth
-        from googleapiclient.discovery import build
+        import google.auth.transport.requests
 
-        creds, _ = google.auth.default(
-            scopes=["https://www.googleapis.com/auth/spreadsheets"]
-        )
-        sheets_service = build("sheets", "v4", credentials=creds, cache_discovery=False)
-        ensure_sheet_tabs()
-        logger.info("Google Sheets two-way sync initialized for sheet %s", GOOGLE_SHEET_ID)
-        return sheets_service
+        def _refresh_adc():
+            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/spreadsheets"])
+            creds.refresh(google.auth.transport.requests.Request())
+            return creds.token, 1800
+
+        tok, exp_in = await asyncio.to_thread(_refresh_adc)
+        if tok:
+            _sheets_token = tok
+            _sheets_token_exp = now + exp_in
+            return _sheets_token
     except Exception as exc:
-        logger.warning("Could not initialize Google Sheets client: %s", exc)
-        return None
+        logger.warning("Could not obtain Google Sheets access token: %s", exc)
+    return None
 
 
-def ensure_sheet_tabs() -> None:
+async def sheets_get_values(range_str: str) -> List[List[Any]]:
+    token = await get_sheets_access_token()
+    if not token:
+        return []
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{GOOGLE_SHEET_ID}/values/{quote(range_str, safe='')}"
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+        r.raise_for_status()
+        return r.json().get("values", [])
+
+
+async def sheets_append_values(range_str: str, values: List[List[Any]]) -> None:
+    token = await get_sheets_access_token()
+    if not token:
+        return
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{GOOGLE_SHEET_ID}/values/{quote(range_str, safe='')}:append"
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.post(
+            url,
+            params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"},
+            headers={"Authorization": f"Bearer {token}"},
+            json={"values": values},
+        )
+        r.raise_for_status()
+
+
+async def sheets_update_values(
+    range_str: str, values: List[List[Any]], value_input_option: str = "USER_ENTERED"
+) -> None:
+    token = await get_sheets_access_token()
+    if not token:
+        return
+    url = f"https://sheets.googleapis.com/v4/spreadsheets/{GOOGLE_SHEET_ID}/values/{quote(range_str, safe='')}"
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        r = await client.put(
+            url,
+            params={"valueInputOption": value_input_option},
+            headers={"Authorization": f"Bearer {token}"},
+            json={"values": values},
+        )
+        r.raise_for_status()
+
+
+async def ensure_sheet_tabs_async() -> None:
     """Ensure 'Messages', 'Pending Replies', 'Contacts', and 'AI Skill & Instructions' tabs exist in the Google Sheet."""
-    if not sheets_service or not GOOGLE_SHEET_ID:
+    global _sheets_tabs_verified
+    if not GOOGLE_SHEET_ID or _sheets_tabs_verified:
+        return
+    token = await get_sheets_access_token()
+    if not token:
         return
     try:
-        meta = (
-            sheets_service.spreadsheets()
-            .get(spreadsheetId=GOOGLE_SHEET_ID)
-            .execute()
-        )
-        existing_titles = {
-            s.get("properties", {}).get("title") for s in meta.get("sheets", [])
-        }
-        requests_body = []
-        for tab in ("Messages", "Pending Replies", "Contacts", "AI Skill & Instructions"):
-            if tab not in existing_titles:
-                requests_body.append({"addSheet": {"properties": {"title": tab}}})
-        if requests_body:
-            sheets_service.spreadsheets().batchUpdate(
-                spreadsheetId=GOOGLE_SHEET_ID, body={"requests": requests_body}
-            ).execute()
-            if "Messages" not in existing_titles:
-                sheets_service.spreadsheets().values().update(
-                    spreadsheetId=GOOGLE_SHEET_ID,
-                    range="'Messages'!A1:F1",
-                    valueInputOption="RAW",
-                    body={
-                        "values": [
-                            ["Timestamp (UTC)", "Chat ID", "Sender", "Direction", "Message", "Message ID"]
-                        ]
-                    },
-                ).execute()
-            if "Pending Replies" not in existing_titles:
-                sheets_service.spreadsheets().values().update(
-                    spreadsheetId=GOOGLE_SHEET_ID,
-                    range="'Pending Replies'!A1:D1",
-                    valueInputOption="RAW",
-                    body={
-                        "values": [
-                            ["Chat ID, Contact Name, or '!ai'", "Reply Text or !ai Instruction", "Status (Leave blank or PENDING)", "Sent Timestamp / AI Response"]
-                        ]
-                    },
-                ).execute()
-            if "Contacts" not in existing_titles:
-                sheets_service.spreadsheets().values().update(
-                    spreadsheetId=GOOGLE_SHEET_ID,
-                    range="'Contacts'!A1:C2",
-                    valueInputOption="RAW",
-                    body={
-                        "values": [
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            headers = {"Authorization": f"Bearer {token}"}
+            meta_r = await client.get(
+                f"https://sheets.googleapis.com/v4/spreadsheets/{GOOGLE_SHEET_ID}",
+                params={"fields": "sheets.properties.title"},
+                headers=headers,
+            )
+            meta_r.raise_for_status()
+            existing_titles = {
+                s.get("properties", {}).get("title")
+                for s in meta_r.json().get("sheets", [])
+            }
+            requests_body = [
+                {"addSheet": {"properties": {"title": tab}}}
+                for tab in ("Messages", "Pending Replies", "Contacts", "AI Skill & Instructions")
+                if tab not in existing_titles
+            ]
+            if requests_body:
+                batch_r = await client.post(
+                    f"https://sheets.googleapis.com/v4/spreadsheets/{GOOGLE_SHEET_ID}:batchUpdate",
+                    headers=headers,
+                    json={"requests": requests_body},
+                )
+                batch_r.raise_for_status()
+                if "Messages" not in existing_titles:
+                    await sheets_update_values(
+                        "'Messages'!A1:F1",
+                        [["Timestamp (UTC)", "Chat ID", "Sender", "Direction", "Message", "Message ID"]],
+                        "RAW",
+                    )
+                if "Pending Replies" not in existing_titles:
+                    await sheets_update_values(
+                        "'Pending Replies'!A1:D1",
+                        [["Chat ID, Contact Name, or '!ai'", "Reply Text or !ai Instruction", "Status (Leave blank or PENDING)", "Sent Timestamp / AI Response"]],
+                        "RAW",
+                    )
+                if "Contacts" not in existing_titles:
+                    await sheets_update_values(
+                        "'Contacts'!A1:C2",
+                        [
                             ["Contact Name", "Phone / Chat ID (e.g. 41791234567@c.us)", "Notes"],
                             ["Self (Message Yourself)", SELF_CHAT_ID or "self", "Message Yourself"],
-                        ]
-                    },
-                ).execute()
-            if "AI Skill & Instructions" not in existing_titles:
-                sheets_service.spreadsheets().values().update(
-                    spreadsheetId=GOOGLE_SHEET_ID,
-                    range="'AI Skill & Instructions'!A1:B10",
-                    valueInputOption="RAW",
-                    body={
-                        "values": [
+                        ],
+                        "RAW",
+                    )
+                if "AI Skill & Instructions" not in existing_titles:
+                    await sheets_update_values(
+                        "'AI Skill & Instructions'!A1:B10",
+                        [
                             ["Topic", "Instructions for Gemini Web / Mobile App & Cloud Bridge"],
                             ["Overview", f"This Google Sheet (ID: {GOOGLE_SHEET_ID}) is synced 24/7 with your Google Cloud WhatsApp + Gemini Bridge VM."],
                             ["Owner Self-Chat ID", f"{SELF_CHAT_ID or 'Auto-detected from WAHA session'} (Message Yourself)"],
@@ -292,21 +360,13 @@ def ensure_sheet_tabs() -> None:
                             ["Sending via WhatsApp (!ai)", "On WhatsApp ('Message Yourself'), type '!ai <instruction>' (e.g., '!ai Send a message to...'). The cloud VM executes the Python tool-calling script directly."],
                             ["Sending via Google Sheet", "In the 'Pending Replies' tab, add a row: Column A = Chat ID, Contact Name, or '!ai'; Column B = Message text (or natural-language AI instruction if Column A is '!ai'); Column C = PENDING. The VM polls every 20s and executes it."],
                             ["Error & Clarification Rule", "MANDATORY: Whenever a contact is unknown, matches multiple people, or an error occurs, the bridge automatically sends a WhatsApp message to your self-chat explaining the error or asking for clarification (with the drafted message attached)."],
-                        ]
-                    },
-                ).execute()
+                        ],
+                        "RAW",
+                    )
+        _sheets_tabs_verified = True
+        logger.info("Google Sheets lightweight two-way sync initialized for sheet %s", GOOGLE_SHEET_ID)
     except Exception as exc:
         logger.warning("Failed verifying Google Sheet tabs: %s", exc)
-
-
-async def run_sheets_call(fn):
-    """Execute a synchronous Google Sheets API call under a lock with a 10s timeout (httplib2 is not thread-safe)."""
-    async with sheets_lock:
-        try:
-            return await asyncio.wait_for(asyncio.to_thread(fn), timeout=10.0)
-        except asyncio.TimeoutError:
-            logger.warning("Google Sheets API call timed out after 10s.")
-            raise
 
 
 async def append_message_to_sheet(
@@ -314,24 +374,10 @@ async def append_message_to_sheet(
 ) -> None:
     if not GOOGLE_SHEET_ID:
         return
-    svc = init_sheets_service()
-    if not svc:
-        return
     ts_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     row = [[ts_str, chat_id, sender, direction, body, msg_id]]
     try:
-        await run_sheets_call(
-            lambda: svc.spreadsheets()
-            .values()
-            .append(
-                spreadsheetId=GOOGLE_SHEET_ID,
-                range="'Messages'!A:F",
-                valueInputOption="USER_ENTERED",
-                insertDataOption="INSERT_ROWS",
-                body={"values": row},
-            )
-            .execute()
-        )
+        await sheets_append_values("'Messages'!A:F", row)
     except Exception as exc:
         logger.warning("Failed appending message to Google Sheet: %s", exc)
 
@@ -413,23 +459,16 @@ async def lookup_contacts_and_chats(query: str) -> List[Dict[str, str]]:
 
     # 2. Google Sheet 'Contacts' tab
     if GOOGLE_SHEET_ID:
-        svc = init_sheets_service()
-        if svc:
-            try:
-                sheet_res = await run_sheets_call(
-                    lambda: svc.spreadsheets()
-                    .values()
-                    .get(spreadsheetId=GOOGLE_SHEET_ID, range="'Contacts'!A2:C200")
-                    .execute()
-                )
-                for row in sheet_res.get("values", []):
-                    if len(row) >= 2 and str(row[0]).strip() and str(row[1]).strip():
-                        name = str(row[0]).strip()
-                        cid = format_phone_or_jid(str(row[1]).strip())
-                        if _matches(name, cid):
-                            results[cid] = name
-            except Exception as exc:
-                logger.debug("Sheet Contacts lookup warning: %s", exc)
+        try:
+            sheet_rows = await sheets_get_values("'Contacts'!A2:C200")
+            for row in sheet_rows:
+                if len(row) >= 2 and str(row[0]).strip() and str(row[1]).strip():
+                    name = str(row[0]).strip()
+                    cid = format_phone_or_jid(str(row[1]).strip())
+                    if _matches(name, cid):
+                        results[cid] = name
+        except Exception as exc:
+            logger.debug("Sheet Contacts lookup warning: %s", exc)
 
     # 3. WAHA active chats and contacts store (with @lid -> @c.us mapping)
     headers = {"X-Api-Key": WAHA_API_KEY}
@@ -490,23 +529,13 @@ async def save_contact_entry(name: str, phone_or_chat_id: str, notes: str = "") 
         conn.commit()
 
     if GOOGLE_SHEET_ID:
-        svc = init_sheets_service()
-        if svc:
-            try:
-                await run_sheets_call(
-                    lambda: svc.spreadsheets()
-                    .values()
-                    .append(
-                        spreadsheetId=GOOGLE_SHEET_ID,
-                        range="'Contacts'!A:C",
-                        valueInputOption="USER_ENTERED",
-                        insertDataOption="INSERT_ROWS",
-                        body={"values": [[clean_name, clean_cid, notes or "Saved by Gemini Bridge"]]},
-                    )
-                    .execute()
-                )
-            except Exception as exc:
-                logger.warning("Failed appending contact to Google Sheet: %s", exc)
+        try:
+            await sheets_append_values(
+                "'Contacts'!A:C",
+                [[clean_name, clean_cid, notes or "Saved by Gemini Bridge"]],
+            )
+        except Exception as exc:
+            logger.warning("Failed appending contact to Google Sheet: %s", exc)
 
     return {"name": clean_name, "chat_id": clean_cid}
 
@@ -774,17 +803,8 @@ async def poll_pending_sheets_replies() -> None:
         await asyncio.sleep(SHEETS_POLL_INTERVAL_SECONDS)
         if not GOOGLE_SHEET_ID:
             continue
-        svc = init_sheets_service()
-        if not svc:
-            continue
         try:
-            result = await run_sheets_call(
-                lambda: svc.spreadsheets()
-                .values()
-                .get(spreadsheetId=GOOGLE_SHEET_ID, range="'Pending Replies'!A2:D100")
-                .execute()
-            )
-            rows = result.get("values", [])
+            rows = await sheets_get_values("'Pending Replies'!A2:D100")
             for idx, row in enumerate(rows, start=2):
                 if len(row) < 2:
                     continue
@@ -807,16 +827,9 @@ async def poll_pending_sheets_replies() -> None:
                             log_message(sent_id or f"sheet_ai_out_{now_ts}", SELF_CHAT_ID, "me", "model", ai_reply, now_ts)
                             asyncio.create_task(append_message_to_sheet(SELF_CHAT_ID, "Gemini Bridge (Sheet !ai)", "OUTBOUND", ai_reply, sent_id or ""))
                         sent_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-                        await run_sheets_call(
-                            lambda r=idx, s=sent_str, resp=(ai_reply or "")[:180]: svc.spreadsheets()
-                            .values()
-                            .update(
-                                spreadsheetId=GOOGLE_SHEET_ID,
-                                range=f"'Pending Replies'!C{r}:D{r}",
-                                valueInputOption="USER_ENTERED",
-                                body={"values": [["COMPLETED", f"[{s}] {resp}"]]},
-                            )
-                            .execute()
+                        await sheets_update_values(
+                            f"'Pending Replies'!C{idx}:D{idx}",
+                            [["COMPLETED", f"[{sent_str}] {(ai_reply or '')[:180]}"]],
                         )
                     except Exception as ai_exc:
                         await notify_owner_error_or_clarification(
@@ -838,16 +851,9 @@ async def poll_pending_sheets_replies() -> None:
                         )
                         await notify_owner_error_or_clarification(err_msg)
                         ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-                        await run_sheets_call(
-                            lambda r=idx, s=ts_now: svc.spreadsheets()
-                            .values()
-                            .update(
-                                spreadsheetId=GOOGLE_SHEET_ID,
-                                range=f"'Pending Replies'!C{r}:D{r}",
-                                valueInputOption="USER_ENTERED",
-                                body={"values": [["NEEDS_CLARIFICATION", f"Unknown contact '{raw_chat_id}' ({s})"]]},
-                            )
-                            .execute()
+                        await sheets_update_values(
+                            f"'Pending Replies'!C{idx}:D{idx}",
+                            [["NEEDS_CLARIFICATION", f"Unknown contact '{raw_chat_id}' ({ts_now})"]],
                         )
                         continue
                     else:
@@ -859,16 +865,9 @@ async def poll_pending_sheets_replies() -> None:
                         )
                         await notify_owner_error_or_clarification(err_msg)
                         ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-                        await run_sheets_call(
-                            lambda r=idx, s=ts_now: svc.spreadsheets()
-                            .values()
-                            .update(
-                                spreadsheetId=GOOGLE_SHEET_ID,
-                                range=f"'Pending Replies'!C{r}:D{r}",
-                                valueInputOption="USER_ENTERED",
-                                body={"values": [["NEEDS_CLARIFICATION", f"Multiple matches ({s})"]]},
-                            )
-                            .execute()
+                        await sheets_update_values(
+                            f"'Pending Replies'!C{idx}:D{idx}",
+                            [["NEEDS_CLARIFICATION", f"Multiple matches ({ts_now})"]],
                         )
                         continue
                 else:
@@ -882,16 +881,9 @@ async def poll_pending_sheets_replies() -> None:
                     asyncio.create_task(append_message_to_sheet(chat_id, "me (Sheet Queue)", "OUTBOUND", reply_text, sent_id or ""))
 
                     sent_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-                    await run_sheets_call(
-                        lambda r=idx, s=sent_str: svc.spreadsheets()
-                        .values()
-                        .update(
-                            spreadsheetId=GOOGLE_SHEET_ID,
-                            range=f"'Pending Replies'!C{r}:D{r}",
-                            valueInputOption="USER_ENTERED",
-                            body={"values": [["SENT", s]]},
-                        )
-                        .execute()
+                    await sheets_update_values(
+                        f"'Pending Replies'!C{idx}:D{idx}",
+                        [["SENT", sent_str]],
                     )
                 except Exception as send_exc:
                     err_detail = str(send_exc)
@@ -901,16 +893,9 @@ async def poll_pending_sheets_replies() -> None:
                         f"`{err_detail}`\n\nPlease check the phone number/Chat ID or let me know how you'd like to proceed."
                     )
                     ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-                    await run_sheets_call(
-                        lambda r=idx, s=ts_now, e=err_detail[:80]: svc.spreadsheets()
-                        .values()
-                        .update(
-                            spreadsheetId=GOOGLE_SHEET_ID,
-                            range=f"'Pending Replies'!C{r}:D{r}",
-                            valueInputOption="USER_ENTERED",
-                            body={"values": [["ERROR", f"{e} ({s})"]]},
-                        )
-                        .execute()
+                    await sheets_update_values(
+                        f"'Pending Replies'!C{idx}:D{idx}",
+                        [["ERROR", f"{err_detail[:80]} ({ts_now})"]],
                     )
         except Exception as exc:
             logger.debug("Google Sheets poll error: %s", exc)
@@ -1281,7 +1266,7 @@ async def handle_incoming_message(payload: Dict[str, Any]) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    init_sheets_service()
+    asyncio.create_task(ensure_sheet_tabs_async())
     asyncio.create_task(configure_waha_session())
     poll_task = asyncio.create_task(poll_pending_sheets_replies())
     presence_task = asyncio.create_task(keep_presence_offline_loop())

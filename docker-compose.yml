@@ -65,7 +65,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 240M
+          memory: 320M
     depends_on:
       - waha
     networks:
