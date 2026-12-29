@@ -1,14 +1,17 @@
 import asyncio
+import ipaddress
 import logging
 import os
 import random
+import re
+import socket
 import sqlite3
 import time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Request
@@ -959,29 +962,89 @@ async def execute_owner_tool_call(fn_name: str, fn_args: Dict[str, Any]) -> Dict
         elif fn_name == "get_recent_whatsapp_messages":
             limit = min(30, max(1, int(fn_args.get("limit") or 10)))
             filter_cid = str(fn_args.get("chat_id") or "").strip()
-            with sqlite3.connect(DB_PATH) as conn:
-                if filter_cid:
-                    norm_filter = format_phone_or_jid(filter_cid)
-                    rows = conn.execute(
-                        "SELECT timestamp, chat_id, sender, role, body FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
-                        (norm_filter, limit),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        "SELECT timestamp, chat_id, sender, role, body FROM messages ORDER BY id DESC LIMIT ?",
-                        (limit,),
-                    ).fetchall()
-            messages_list = [
-                {
-                    "timestamp_utc": datetime.fromtimestamp(r[0], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                    "chat_id": r[1],
-                    "sender": r[2],
-                    "role": r[3],
-                    "body": r[4],
-                }
-                for r in reversed(rows)
-            ]
+            messages_list: List[Dict[str, Any]] = []
+            if filter_cid:
+                norm_filter = format_phone_or_jid(filter_cid)
+                # Prefer live WAHA store history (includes the owner's own manually sent messages/links!)
+                try:
+                    headers = {"X-Api-Key": WAHA_API_KEY}
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        r_msgs = await client.get(
+                            f"{WAHA_BASE_URL}/api/{WAHA_SESSION}/chats/{quote(norm_filter, safe='')}/messages",
+                            params={"limit": limit},
+                            headers=headers,
+                        )
+                        if r_msgs.status_code == 200:
+                            raw_msgs = r_msgs.json()
+                            if isinstance(raw_msgs, list) and raw_msgs:
+                                raw_msgs.sort(key=lambda m: int(m.get("timestamp") or 0))
+                                for m in raw_msgs[-limit:]:
+                                    body_txt = str(m.get("body") or "").strip()
+                                    if not body_txt:
+                                        continue
+                                    ts_val = int(m.get("timestamp") or 0)
+                                    is_me = bool(m.get("fromMe", False))
+                                    messages_list.append(
+                                        {
+                                            "timestamp_utc": datetime.fromtimestamp(ts_val, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if ts_val else "",
+                                            "chat_id": norm_filter,
+                                            "sender": "owner (me)" if is_me else str(m.get("participant") or m.get("from") or norm_filter),
+                                            "from_me": is_me,
+                                            "body": body_txt,
+                                        }
+                                    )
+                except Exception as waha_exc:
+                    logger.debug("WAHA live chat history lookup warning: %s", waha_exc)
+
+            if not messages_list:
+                with sqlite3.connect(DB_PATH) as conn:
+                    if filter_cid:
+                        norm_filter = format_phone_or_jid(filter_cid)
+                        rows = conn.execute(
+                            "SELECT timestamp, chat_id, sender, role, body FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT ?",
+                            (norm_filter, limit),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT timestamp, chat_id, sender, role, body FROM messages ORDER BY id DESC LIMIT ?",
+                            (limit,),
+                        ).fetchall()
+                messages_list = [
+                    {
+                        "timestamp_utc": datetime.fromtimestamp(r[0], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                        "chat_id": r[1],
+                        "sender": r[2],
+                        "role": r[3],
+                        "body": r[4],
+                    }
+                    for r in reversed(rows)
+                ]
             return {"messages": messages_list}
+        elif fn_name == "fetch_webpage_text":
+            url = str(fn_args.get("url") or "").strip()
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return {"status": "ERROR", "error": "Only public http:// or https:// URLs are allowed."}
+            # SSRF guard: block private, loopback, link-local, and metadata IPs
+            try:
+                infos = await asyncio.to_thread(socket.getaddrinfo, parsed.hostname, None)
+                for info in infos:
+                    ip_obj = ipaddress.ip_address(info[4][0])
+                    if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+                        return {"status": "ERROR", "error": "Access to private or internal network addresses is blocked."}
+            except Exception as dns_exc:
+                return {"status": "ERROR", "error": f"Could not resolve hostname: {dns_exc}"}
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                r = await client.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; WhatsAppGeminiBridge/1.0)"})
+                r.raise_for_status()
+                html = r.text[:120000]
+            # Strip script/style and HTML tags into readable plain text
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
+            title = re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else ""
+            cleaned = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+            cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+            return {"url": str(r.url), "title": title, "text_excerpt": cleaned[:3500]}
         else:
             return {"status": "ERROR", "error": f"Unknown tool: {fn_name}"}
     except Exception as exc:
@@ -1044,19 +1107,33 @@ OWNER_TOOLS = [
             ),
             types.FunctionDeclaration(
                 name="get_recent_whatsapp_messages",
-                description="Get recent WhatsApp messages logged by the bridge across all chats or for a specific chat_id.",
+                description="Get recent WhatsApp messages (including links and manual messages sent by the owner) from a specific chat_id or across all chats.",
                 parameters=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
                         "chat_id": types.Schema(
                             type=types.Type.STRING,
-                            description="Optional chat_id filter (leave empty for all recent messages).",
+                            description="Target chat_id (e.g., the current chat_id for 'here', or leave empty for all recent messages).",
                         ),
                         "limit": types.Schema(
                             type=types.Type.INTEGER,
                             description="Max number of recent messages to return (default 10).",
                         ),
                     },
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="fetch_webpage_text",
+                description="Fetch the title and readable text excerpt of a public http:// or https:// webpage URL to understand its context (e.g. a poll, event, or article link shared in chat).",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "url": types.Schema(
+                            type=types.Type.STRING,
+                            description="The full public http:// or https:// URL to fetch.",
+                        ),
+                    },
+                    required=["url"],
                 ),
             ),
         ]
@@ -1097,27 +1174,29 @@ async def generate_gemini_reply(chat_id: str, user_prompt: str, is_owner: bool =
         )
 
     model_name = "gemini-3.8-flash" if GEMINI_MODEL in ("gemini-2.5-flash", "gemini-flash-latest") else GEMINI_MODEL
-    sys_instruction = f"{SYSTEM_PROMPT}\n\n{OWNER_INSTRUCTIONS}" if is_owner else SYSTEM_PROMPT
+    if is_owner:
+        sys_instruction = (
+            f"{SYSTEM_PROMPT}\n\n{OWNER_INSTRUCTIONS}\n"
+            f"CONTEXT: The owner sent this command inside chat_id='{chat_id}'. "
+            f"If they say 'here' or 'this chat', call get_recent_whatsapp_messages(chat_id='{chat_id}', limit=15). "
+            f"If they reference a webpage link for context, call fetch_webpage_text(url=...) to read it."
+        )
+    else:
+        sys_instruction = SYSTEM_PROMPT
     config = types.GenerateContentConfig(
         system_instruction=sys_instruction,
         temperature=0.7,
         tools=OWNER_TOOLS if is_owner else None,
     )
 
-    for _step in range(5):
-        if _step > 0:
-            # Brief pacing between multi-turn tool calls to avoid Vertex AI per-second DSQ burst limits
-            await asyncio.sleep(1.5)
-
-        response = None
+    async def _call_model(call_config: types.GenerateContentConfig):
         for attempt in range(4):
             try:
-                response = await gemini_client.aio.models.generate_content(
+                return await gemini_client.aio.models.generate_content(
                     model=model_name,
                     contents=history,
-                    config=config,
+                    config=call_config,
                 )
-                break
             except Exception as exc:
                 err_str = str(exc)
                 if ("429" in err_str or "RESOURCE_EXHAUSTED" in err_str) and attempt < 3:
@@ -1131,6 +1210,13 @@ async def generate_gemini_reply(chat_id: str, user_prompt: str, is_owner: bool =
                 else:
                     raise
 
+    response = None
+    for _step in range(8):
+        if _step > 0:
+            # Brief pacing between multi-turn tool calls to avoid Vertex AI per-second DSQ burst limits
+            await asyncio.sleep(1.5)
+
+        response = await _call_model(config)
         function_calls = getattr(response, "function_calls", None)
         if not function_calls:
             return (response.text or "").strip()
@@ -1153,7 +1239,14 @@ async def generate_gemini_reply(chat_id: str, user_prompt: str, is_owner: bool =
             )
         history.append(types.Content(role="user", parts=tool_parts))
 
-    return (response.text or "").strip()
+    # If the tool-call budget was reached, synthesize a final text reply with tools disabled
+    final_config = types.GenerateContentConfig(
+        system_instruction=sys_instruction,
+        temperature=0.7,
+        tools=None,
+    )
+    final_response = await _call_model(final_config)
+    return (final_response.text or "").strip()
 
 
 async def handle_incoming_message(payload: Dict[str, Any]) -> None:
@@ -1199,8 +1292,12 @@ async def handle_incoming_message(payload: Dict[str, Any]) -> None:
     )
 
     if from_me:
-        # Never reply to our own messages unless the user explicitly typed the trigger prefix (e.g. !ai)
+        # Never auto-reply to our own manual messages unless the user explicitly typed the trigger prefix (e.g. !ai),
+        # but DO passively log them to SQLite so Gemini has full context of links/messages you sent in any chat!
         if not has_trigger:
+            target_cid = to_id if (chat_id == SELF_CHAT_ID and to_id and to_id != SELF_CHAT_ID) else chat_id
+            if not is_duplicate_or_mark(msg_id, target_cid):
+                log_message(msg_id, target_cid, "me (manual)", "user", body, timestamp)
             return
 
     # 3. Deduplication check
